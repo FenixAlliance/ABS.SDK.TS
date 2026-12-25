@@ -74,6 +74,46 @@ Notes:
 Verified on 2026-10-16 against 2.5.0 from npmjs: a clean folder, `npm install`, a bundle built with esbuild, `POST /login`
 and then `GET /api/v2/Me` returning HTTP 200.
 
+## Dictation (2.6.0)
+
+`app/dictation.ts` turns microphone audio into text through the ABS speech-to-text API. It cuts the audio into clips of
+at most 25 seconds, at a pause or at the limit, sends one clip at a time, and yields one `final` event per clip.
+
+```ts
+import { startDictation, NoticeKeys } from '@fenixalliance/abs-api-client/app/dictation';
+
+const session = startDictation({
+  baseUrl: 'https://your-abs-instance',
+  tenantId,                                  // sent as the X-TenantId header
+  getToken: async () => accessToken,         // called per request; never put in a URL
+  confirmedNoticeVersion: userConfirmed,     // the notice version YOUR user confirmed, for example 'v1'
+  source,                                    // AsyncIterable<Int16Array>: mono PCM16 frames
+  sampleRate: 16000,                         // 16000 or 24000
+  language: 'es-CO',                         // optional BCP 47 hint, at most 35 characters
+  signal: controller.signal,                 // optional; aborting ends the session quietly
+});
+
+for await (const event of session) {
+  if (event.kind === 'ready') showCloudIndicator(event.settings.processor);
+  if (event.kind === 'final') appendToComposer(event.text);
+  if (event.kind === 'error') handle(event.error.code);
+}
+```
+
+What the helper does, and refuses to do:
+- **It reads the workspace setting first** (`GET /api/v2/IntelligenceService/SpeechToText/Settings`). Audio is sent
+  only when `processing` is `cloud`. `on_device`, an unknown value, a refusal or no answer ends the session with
+  `dictation.forbidden_local`, and no audio leaves the device.
+- **Your app shows the notice, not the helper.** Render the strings for the `NoticeKeys` (`dictation.notice.v1.*`) in
+  your own UI, and pass the confirmed version as `confirmedNoticeVersion`. The helper never fills it in. When the
+  server's `noticeVersion` is newer, or the server answers `428 dictation.notice_required`, the session ends with
+  `dictation.notice_required`; show the notice again, then start a new session. The helper never retries it.
+- **Retries:** `dictation.busy` is retried once after a short random wait. Every other refusal ends the session with a
+  `DictationError` whose `code` is a fixed `dictation.*` value.
+- **Privacy:** the helper never logs or stores audio, text or tokens, and its error messages never carry them. It
+  returns text and never sends a message anywhere.
+- Browser capture (a `MediaStream`) needs your own adapter to mono PCM16 frames; this release takes frames only.
+
 # Welcome to the Alliance Business Suite Documentation!
 
 Aiming to help organizations reach beyond expectations, the Alliance Business Suite is designed to augment businesses across industries worldwide through a low-code, and fully customizable business development platform.

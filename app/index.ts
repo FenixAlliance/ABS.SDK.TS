@@ -47,3 +47,4 @@ export * as UblIntegration from "../clients/ublIntegration";
 export * as UsersService from "../clients/usersService";
 export * as WalletsService from "../clients/walletsService";
 export * as WorkflowsService from "../clients/workflowsService";
+export * as Dictation from "./dictation";

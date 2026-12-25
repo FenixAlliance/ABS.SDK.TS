@@ -12,3 +12,4 @@ storybook-static/
 *.ps1
 *.sln
 FenixAlliance.ABP.SDK.TypeScript.xml
+app/*.test.mjs
