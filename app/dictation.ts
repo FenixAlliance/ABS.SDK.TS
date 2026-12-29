@@ -91,8 +91,11 @@ export type DictationEvent =
 
 /** What startDictation returns: the events, plus the mode switch (stream transport only; ignored for clips). */
 export interface DictationSession extends AsyncIterable<DictationEvent> {
-    /** Switches between dictation and command mode. Only the caller switches it, never speech. */
-    setMode(mode: "dictation" | "command"): void;
+    /**
+     * Sets the dictation mode. Only the caller switches it, never speech. Command mode is not offered: the server
+     * refuses it and ends the stream, so any other value is ignored and sends nothing.
+     */
+    setMode(mode: "dictation"): void;
 }
 
 export interface DictationOptions {
@@ -135,7 +138,7 @@ export function startDictation(options: DictationOptions): DictationSession {
         [Symbol.asyncIterator]: () =>
             (options?.transport === "stream" ? runStream(options, control) : run(options))[Symbol.asyncIterator](),
         setMode(mode) {
-            if (mode !== "dictation" && mode !== "command") return;
+            if (mode !== "dictation") return;
             control.mode = mode;
             sendMode(control);
         },
@@ -180,7 +183,7 @@ const StopTimedOut = -1;
 const MaxBuffered = 64 * 1024;
 
 interface StreamControl {
-    mode: "dictation" | "command" | undefined;
+    mode: "dictation" | undefined;
     socket: WebSocket | undefined;
 }
 

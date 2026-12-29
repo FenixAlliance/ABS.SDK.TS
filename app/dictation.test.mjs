@@ -510,7 +510,7 @@ test("stream: only 16 kHz is accepted, before any request", async () => {
     assert.equal(fake.calls.length, 0);
 });
 
-test("stream: setMode sends the mode frame; the clip transport ignores it", async () => {
+test("stream: setMode(\"dictation\") sends the mode frame; the clip transport ignores it", async () => {
     const fake = fakeFetch(json(200, cloud()), [ticketAnswer()]);
     const sockets = fakeSockets(socket => {
         happyScript(socket);
@@ -519,12 +519,32 @@ test("stream: setMode sends the mode frame; the clip transport ignores it", asyn
     const seen = [];
     for await (const event of session) {
         seen.push(event);
-        if (event.kind === "partial") session.setMode("command");
+        if (event.kind === "partial") session.setMode("dictation");
     }
 
     const texts = sockets.sockets[0].sent.filter(d => typeof d === "string").map(d => JSON.parse(d));
-    assert.deepEqual(texts[0], { type: "mode", value: "command" });
+    assert.deepEqual(texts[0], { type: "mode", value: "dictation" });
     assert.equal(errorOf(seen), undefined);
+    startDictation(options(fakeFetch(json(200, cloud())))).setMode("dictation"); // no throw
+});
+
+test("stream: command mode is not offered; setMode(\"command\") sends no frame and the stream ends normally", async () => {
+    const fake = fakeFetch(json(200, cloud()), [ticketAnswer()]);
+    const sockets = fakeSockets(socket => {
+        happyScript(socket);
+    });
+    const session = startDictation(streamOptions(fake, sockets, { source: slow(4) }));
+    const seen = [];
+    for await (const event of session) {
+        seen.push(event);
+        if (event.kind === "partial") session.setMode("command"); // a plain JS caller, past the type
+    }
+
+    const modes = sockets.sockets[0].sent.filter(d => typeof d === "string").map(d => JSON.parse(d))
+        .filter(m => m.type === "mode");
+    assert.deepEqual(modes, []);
+    assert.equal(errorOf(seen), undefined);
+    assert.equal(seen.at(-1).kind, "closed");
     startDictation(options(fakeFetch(json(200, cloud())))).setMode("command"); // no throw
 });
 

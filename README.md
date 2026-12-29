@@ -114,11 +114,11 @@ What the helper does, and refuses to do:
   returns text and never sends a message anywhere.
 - Browser capture (a `MediaStream`) needs your own adapter to mono PCM16 frames; this release takes frames only.
 
-### Live streaming (2.7.0)
+### Live streaming (2.7.1)
 
 Pass `transport: "stream"` to get words while the person speaks instead of one result per clip. The source must be
-16 kHz. The session also yields `partial`, `formatted` and `commandResult` events, and `session.setMode("command")` or
-`setMode("dictation")` switches the mode (only your app switches it, never speech).
+16 kHz. The session also yields `partial` and `formatted` events. Command mode is not offered yet:
+`session.setMode` takes only `"dictation"` (the default), and any other value is ignored and sends nothing.
 
 - The same settings check and notice rule run first. Then the helper asks the API for a single-use ticket and opens
   the stream socket the API names. It opens it only when the address is `wss:` on the same host and port as `baseUrl`.
