@@ -114,6 +114,21 @@ What the helper does, and refuses to do:
   returns text and never sends a message anywhere.
 - Browser capture (a `MediaStream`) needs your own adapter to mono PCM16 frames; this release takes frames only.
 
+### Live streaming (2.7.0)
+
+Pass `transport: "stream"` to get words while the person speaks instead of one result per clip. The source must be
+16 kHz. The session also yields `partial`, `formatted` and `commandResult` events, and `session.setMode("command")` or
+`setMode("dictation")` switches the mode (only your app switches it, never speech).
+
+- The same settings check and notice rule run first. Then the helper asks the API for a single-use ticket and opens
+  the stream socket the API names. It opens it only when the address is `wss:` on the same host and port as `baseUrl`.
+  The ticket is never logged, stored or put in a URL.
+- Audio goes out in frames of 20 ms to 32 KiB, never faster than 1.5 times real time.
+- Every stream refusal ends the session with a fixed `dictation.*` code (`dictation.stream_refused`,
+  `dictation.unpriced`, `dictation.busy`, `dictation.too_long`, `dictation.too_large` and the codes above). Only an
+  unavailable provider or a dropped connection is retried, once, with a new ticket.
+- Outside a browser, pass a WebSocket class as `WebSocket` (Node 22 has one built in).
+
 # Welcome to the Alliance Business Suite Documentation!
 
 Aiming to help organizations reach beyond expectations, the Alliance Business Suite is designed to augment businesses across industries worldwide through a low-code, and fully customizable business development platform.

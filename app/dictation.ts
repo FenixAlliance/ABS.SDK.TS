@@ -14,6 +14,17 @@
 //  - dictation.busy gets one retry after a short random wait. Every other refusal ends the session.
 //  - No audio, text or token is ever logged, and none appears in an error message. Tokens never go in a URL.
 //  - The helper returns text; it never sends a message anywhere.
+//
+// DICT-SDK-STREAM (8015): transport "stream" uses the live route of DICT-1 (ADO 7753) instead of clips
+// (Security DESIGN OK m1798566903302, Comms contract m1798566315305 sections 1-3):
+//  - The same settings pre-read, then POST .../SpeechToText/StreamTickets mints a single-use ticket.
+//  - The reply's socketUrl must be wss:, on the same host and port as baseUrl, with no userinfo or query, on the fixed
+//    path, and the ticket must be 22 base64url characters. Otherwise no WebSocket is ever built.
+//  - The ticket is used only in the one offer ["abs.dictation.v1", "ticket.<ticket>"]; it is never kept, logged or put
+//    in a URL or an error. The server must echo exactly "abs.dictation.v1".
+//  - Audio: PCM16 LE mono 16 kHz, frames of 640 B to 32 KiB, never faster than 1.5x real time, with back-pressure.
+//  - The coded closes map 1:1 to DictationCodes; the server's reason text never surfaces. Only "unavailable" (4011)
+//    or a drop reconnects, once, with a new ticket.
 
 /** The notice text keys (version v1). The helper ships no notice text: hosts render their own localized strings. */
 export const NoticeKeys = {
@@ -38,6 +49,10 @@ export const DictationCodes = {
     forbiddenLocal: "dictation.forbidden_local",
     noticeRequired: "dictation.notice_required",
     settingsUnavailable: "dictation.settings_unavailable",
+    /** Stream close "refused" (4001): the ticket, the offer, a changed setting or a bad frame. Never retried. */
+    streamRefused: "dictation.stream_refused",
+    /** Stream close "unpriced" (4002): no price or budget, or the running cost went over it. */
+    unpriced: "dictation.unpriced",
     /** The helper's own code for a failure it cannot name (a network error, an unreadable answer). */
     requestFailed: "dictation.request_failed",
     /** The helper's own code for a caller-side mistake (a missing option, a bad sample rate). */
@@ -67,9 +82,18 @@ export interface DictationSettings {
 
 export type DictationEvent =
     | { kind: "ready"; settings: DictationSettings }
+    | { kind: "partial"; text: string }
     | { kind: "final"; text: string; language: string | null; durationMs: number }
+    | { kind: "formatted"; text: string }
+    | { kind: "commandResult"; command: string }
     | { kind: "error"; error: DictationError }
     | { kind: "closed" };
+
+/** What startDictation returns: the events, plus the mode switch (stream transport only; ignored for clips). */
+export interface DictationSession extends AsyncIterable<DictationEvent> {
+    /** Switches between dictation and command mode. Only the caller switches it, never speech. */
+    setMode(mode: "dictation" | "command"): void;
+}
 
 export interface DictationOptions {
     /** The API origin, for example https://absuite.net. */
@@ -91,6 +115,10 @@ export interface DictationOptions {
     fetch?: typeof fetch;
     /** The clip ceiling in seconds (default 25, at most 60). */
     maxClipSeconds?: number;
+    /** "clips" (default): one POST per clip. "stream": the live WebSocket route, 16 kHz only. */
+    transport?: "clips" | "stream";
+    /** Replaceable for tests and non-browser hosts. Defaults to globalThis.WebSocket. Stream transport only. */
+    WebSocket?: typeof WebSocket;
 }
 
 const SettingsPath = "/api/v2/IntelligenceService/SpeechToText/Settings";
@@ -101,8 +129,17 @@ const SilenceMs = 700;
 const MinClipMs = 2000;
 
 /** Starts a dictation session. Iterate it for events; it ends with "closed" (after an "error" when it was refused). */
-export function startDictation(options: DictationOptions): AsyncIterable<DictationEvent> {
-    return { [Symbol.asyncIterator]: () => run(options)[Symbol.asyncIterator]() };
+export function startDictation(options: DictationOptions): DictationSession {
+    const control: StreamControl = { mode: undefined, socket: undefined };
+    return {
+        [Symbol.asyncIterator]: () =>
+            (options?.transport === "stream" ? runStream(options, control) : run(options))[Symbol.asyncIterator](),
+        setMode(mode) {
+            if (mode !== "dictation" && mode !== "command") return;
+            control.mode = mode;
+            sendMode(control);
+        },
+    };
 }
 
 async function* run(options: DictationOptions): AsyncGenerator<DictationEvent> {
@@ -121,6 +158,324 @@ async function* run(options: DictationOptions): AsyncGenerator<DictationEvent> {
         if (!isAbort(failure, options.signal)) yield { kind: "error", error: asDictationError(failure) };
     }
     yield { kind: "closed" };
+}
+
+// ---- stream transport (8015) ----
+
+const StreamTicketsPath = "/api/v2/IntelligenceService/SpeechToText/StreamTickets";
+const StreamPath = "/api/v2/IntelligenceService/SpeechToText/Stream";
+const StreamSubprotocol = "abs.dictation.v1";
+const TicketPattern = /^[A-Za-z0-9_-]{22}$/;
+const StreamSampleRate = 16000;
+/** 20 ms of PCM16 at 16 kHz: the server's frame floor. */
+export const StreamMinFrameBytes = 640;
+/** The server's frame ceiling. */
+export const StreamMaxFrameBytes = 32768;
+/** The helper never sends faster than this many times real time (the server's bucket allows 2). */
+export const StreamPace = 1.5;
+const BytesPerMs = StreamSampleRate * 2 / 1000;
+const StopWaitMs = 10_000;
+const MaxBuffered = 64 * 1024;
+
+interface StreamControl {
+    mode: "dictation" | "command" | undefined;
+    socket: WebSocket | undefined;
+}
+
+type Incoming = { event: DictationEvent } | { close: number };
+
+/** The close number to the error it ends with; null = a normal end; "retry" = one reconnect is allowed. */
+function closeOutcome(code: number): DictationError | null | "retry" {
+    switch (code) {
+        case 4000: return null;
+        case 4001: return new DictationError(DictationCodes.streamRefused);
+        case 4002: return new DictationError(DictationCodes.unpriced);
+        case 4003: return new DictationError(DictationCodes.forbiddenLocal);
+        case 4009: return new DictationError(DictationCodes.tooLarge);
+        case 4013: return new DictationError(DictationCodes.tooLong);
+        case 4028: return new DictationError(DictationCodes.noticeRequired);
+        case 4029: return new DictationError(DictationCodes.busy);
+        case 4011:
+        case 1006: return "retry";
+        default: return new DictationError(DictationCodes.requestFailed);
+    }
+}
+
+function sendMode(control: StreamControl): void {
+    const socket = control.socket;
+    if (control.mode && socket && socket.readyState === 1) {
+        socket.send(JSON.stringify({ type: "mode", value: control.mode }));
+    }
+}
+
+async function* runStream(options: DictationOptions, control: StreamControl): AsyncGenerator<DictationEvent> {
+    const frames = streamFrames(options.source)[Symbol.asyncIterator]();
+    const queue: Incoming[] = [];
+    let wake: (() => void) | undefined;
+    const push = (item: Incoming) => {
+        queue.push(item);
+        wake?.();
+    };
+    // One sender for the whole session; it writes to whichever socket is open, so a reconnect loses no frame.
+    const link: StreamLink = { socket: undefined, startedAt: 0, sentBytes: 0, stopped: false, sourceDone: false, waiters: [] };
+    let stopTimer: ReturnType<typeof setTimeout> | undefined;
+    const onAbort = () => {
+        if (link.socket?.readyState === 1) link.socket.send(JSON.stringify({ type: "stop" }));
+        push({ close: 4000 });
+    };
+    let sender: Promise<void> | undefined;
+
+    try {
+        validate(options);
+        if (options.sampleRate !== StreamSampleRate) throw new DictationError(DictationCodes.invalidOptions);
+        const settings = await readSettings(options);
+        if (settings.processing !== "cloud") throw new DictationError(DictationCodes.forbiddenLocal);
+        if (settings.noticeVersion !== options.confirmedNoticeVersion) throw new DictationError(DictationCodes.noticeRequired);
+        yield { kind: "ready", settings };
+        options.signal?.addEventListener("abort", onAbort, { once: true });
+
+        for (let attempt = 0; ; attempt++) {
+            let socket: WebSocket;
+            try {
+                socket = await openStream(options, push);
+            } catch (failure) {
+                // A refusal before the upgrade (403 or 404) is a drop to a browser (Security R3): one more try at most.
+                if (!(failure instanceof StreamDrop)) throw failure;
+                if (attempt === 0 && !link.sourceDone && !options.signal?.aborted) continue;
+                throw new DictationError(DictationCodes.providerUnavailable);
+            }
+            setSocket(link, socket);
+            control.socket = socket;
+            sendMode(control);
+            sender ??= pump(link, frames, () => {
+                if (link.socket?.readyState === 1) link.socket.send(JSON.stringify({ type: "stop" }));
+                stopTimer = setTimeout(() => push({ close: 4000 }), StopWaitMs);
+            }).catch(() => push({ close: 1006 }));
+
+            let outcome: DictationError | null | "retry" = null;
+            for (;;) {
+                if (queue.length === 0) await new Promise<void>(resolve => { wake = resolve; });
+                wake = undefined;
+                const item = queue.shift();
+                if (item === undefined) continue;
+                if ("event" in item) {
+                    yield item.event;
+                    continue;
+                }
+                outcome = closeOutcome(item.close);
+                break;
+            }
+            setSocket(link, undefined);
+            control.socket = undefined;
+            if (socket.readyState === 0 || socket.readyState === 1) socket.close(1000);
+
+            if (outcome === null || options.signal?.aborted) break;
+            if (outcome === "retry") {
+                if (attempt === 0 && !link.sourceDone) continue;
+                throw new DictationError(DictationCodes.providerUnavailable);
+            }
+            throw outcome;
+        }
+    } catch (failure) {
+        if (!isAbort(failure, options.signal)) yield { kind: "error", error: asDictationError(failure) };
+    } finally {
+        link.stopped = true;
+        setSocket(link, undefined);
+        control.socket = undefined;
+        if (stopTimer !== undefined) clearTimeout(stopTimer);
+        options.signal?.removeEventListener("abort", onAbort);
+        // Never wait on the source here: a live microphone may not yield again. The sender checks "stopped" before any send.
+        void frames.return?.(undefined).catch(() => undefined);
+        void sender;
+    }
+    yield { kind: "closed" };
+}
+
+interface StreamLink {
+    socket: WebSocket | undefined;
+    startedAt: number;
+    sentBytes: number;
+    stopped: boolean;
+    sourceDone: boolean;
+    waiters: (() => void)[];
+}
+
+function setSocket(link: StreamLink, socket: WebSocket | undefined): void {
+    link.socket = socket;
+    link.startedAt = Date.now();
+    link.sentBytes = 0;
+    for (const waiter of link.waiters.splice(0)) waiter();
+}
+
+/** The open socket, or undefined once the session stopped. Waits through a reconnect. */
+async function openSocket(link: StreamLink): Promise<WebSocket | undefined> {
+    while (!link.stopped && (link.socket === undefined || link.socket.readyState !== 1)) {
+        await new Promise<void>(resolve => link.waiters.push(resolve));
+    }
+    return link.stopped ? undefined : link.socket;
+}
+
+/** Pulls one frame only after the last one is out (back-pressure), never faster than StreamPace x real time. */
+async function pump(link: StreamLink, frames: AsyncIterator<Uint8Array>, onSourceEnd: () => void): Promise<void> {
+    for (;;) {
+        const next = await frames.next();
+        if (link.stopped) return;
+        if (next.done) break;
+        const frame = next.value;
+        for (;;) {
+            const socket = await openSocket(link);
+            if (socket === undefined) return;
+            const due = link.sentBytes / BytesPerMs / StreamPace - (Date.now() - link.startedAt);
+            if (due > 0) await pause(due);
+            while (link.socket === socket && socket.bufferedAmount > MaxBuffered) await pause(20);
+            if (link.stopped) return;
+            if (link.socket !== socket || socket.readyState !== 1) continue;
+            socket.send(frame);
+            link.sentBytes += frame.byteLength;
+            break;
+        }
+    }
+    link.sourceDone = true;
+    if (!link.stopped) onSourceEnd();
+}
+
+/** Mints a ticket and opens the socket. Resolves once the server echoed exactly abs.dictation.v1. */
+async function openStream(options: DictationOptions, push: (item: Incoming) => void): Promise<WebSocket> {
+    const minted = await mintTicket(options);
+    const Socket = options.WebSocket ?? globalThis.WebSocket;
+    if (typeof Socket !== "function") throw new DictationError(DictationCodes.invalidOptions);
+
+    return await new Promise<WebSocket>((resolve, reject) => {
+        let opened = false;
+        const socket = new Socket(minted.socketUrl, [StreamSubprotocol, "ticket." + minted.ticket]);
+        socket.binaryType = "arraybuffer";
+        socket.onopen = () => {
+            if (socket.protocol !== StreamSubprotocol) {
+                socket.close(1000);
+                reject(new DictationError(DictationCodes.requestFailed));
+                return;
+            }
+            opened = true;
+            resolve(socket);
+        };
+        socket.onmessage = message => {
+            if (typeof message.data !== "string") return;
+            const event = wireEvent(message.data);
+            if (event) push({ event });
+        };
+        socket.onclose = close => {
+            if (opened) {
+                push({ close: close.code });
+                return;
+            }
+            const outcome = closeOutcome(close.code);
+            reject(outcome === "retry" || outcome === null || close.code === 1005 ? new StreamDrop() : outcome);
+        };
+        socket.onerror = () => {
+            if (!opened) reject(new StreamDrop());
+        };
+    });
+}
+
+/** A socket that never opened (Security R3: a 403 or 404 before the upgrade looks like 1006 to a browser). */
+class StreamDrop extends Error {}
+
+async function mintTicket(options: DictationOptions): Promise<{ ticket: string; socketUrl: string }> {
+    const body: Record<string, string> = { confirmedNoticeVersion: options.confirmedNoticeVersion };
+    if (options.language) body.language = options.language;
+    const response = await send(options, join(options.baseUrl, StreamTicketsPath), {
+        method: "POST",
+        headers: { ...(await headers(options)), "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+    });
+    if (!response.ok) {
+        const code = await errorCode(response);
+        throw new DictationError(response.status === 428 ? DictationCodes.noticeRequired : code, response.status);
+    }
+    const answer = await readJson(response);
+    const ticket = field(answer, "ticket");
+    const socketUrl = field(answer, "socketUrl");
+    if (typeof ticket !== "string" || !TicketPattern.test(ticket)
+        || typeof socketUrl !== "string" || !sameHostStream(socketUrl, options.baseUrl)) {
+        throw new DictationError(DictationCodes.requestFailed);
+    }
+    return { ticket, socketUrl };
+}
+
+/** wss:, the same host and port as baseUrl, no userinfo, query or fragment, the fixed stream path. */
+export function sameHostStream(socketUrl: string, baseUrl: string): boolean {
+    let socket: URL;
+    let base: URL;
+    try {
+        socket = new URL(socketUrl);
+        base = new URL(baseUrl);
+    } catch {
+        return false;
+    }
+    const port = (url: URL) => url.port || (url.protocol === "http:" || url.protocol === "ws:" ? "80" : "443");
+    return socket.protocol === "wss:"
+        && socket.hostname.toLowerCase() === base.hostname.toLowerCase()
+        && port(socket) === port(base)
+        && socket.username === "" && socket.password === ""
+        && socket.search === "" && socket.hash === ""
+        && socket.pathname === StreamPath;
+}
+
+/** The wire events (Comms m1798566956200): lowercase, hyphenated; "end" is a close, never an event. */
+function wireEvent(data: string): DictationEvent | undefined {
+    let body: unknown;
+    try {
+        body = JSON.parse(data);
+    } catch {
+        return undefined;
+    }
+    const type = field(body, "type");
+    const text = field(body, "text");
+    const words = typeof text === "string" ? text : "";
+    switch (type) {
+        case "partial": return { kind: "partial", text: words };
+        case "final": {
+            const durationMs = field(body, "durationMs");
+            const language = field(body, "language");
+            return {
+                kind: "final",
+                text: words,
+                language: typeof language === "string" ? language : null,
+                durationMs: typeof durationMs === "number" ? durationMs : 0,
+            };
+        }
+        case "formatted": return { kind: "formatted", text: words };
+        case "command-result": {
+            const commandId = field(body, "commandId");
+            return { kind: "commandResult", command: typeof commandId === "string" ? commandId : "" };
+        }
+        default: return undefined;
+    }
+}
+
+/** Re-cuts the source into PCM16 LE frames of StreamMinFrameBytes to StreamMaxFrameBytes (the last may be shorter). */
+async function* streamFrames(source: AsyncIterable<Int16Array>): AsyncGenerator<Uint8Array> {
+    let held = new Uint8Array(0);
+    for await (const samples of source) {
+        const bytes = new Uint8Array(samples.length * 2);
+        const view = new DataView(bytes.buffer);
+        for (let i = 0; i < samples.length; i++) view.setInt16(i * 2, samples[i] ?? 0, true);
+        const joined = new Uint8Array(held.length + bytes.length);
+        joined.set(held, 0);
+        joined.set(bytes, held.length);
+        let at = 0;
+        while (joined.length - at >= StreamMinFrameBytes) {
+            const take = Math.min(joined.length - at, StreamMaxFrameBytes);
+            yield joined.slice(at, at + take);
+            at += take;
+        }
+        held = joined.slice(at);
+    }
+    if (held.length > 0) yield held;
+}
+
+function pause(ms: number): Promise<void> {
+    return new Promise(resolve => setTimeout(resolve, ms));
 }
 
 function validate(options: DictationOptions): void {
