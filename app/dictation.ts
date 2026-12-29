@@ -175,6 +175,8 @@ export const StreamMaxFrameBytes = 32768;
 export const StreamPace = 1.5;
 const BytesPerMs = StreamSampleRate * 2 / 1000;
 const StopWaitMs = 10_000;
+/** Not a wire code: no close within StopWaitMs of the stop, so a last final may be missing (Comms m1798567309939). */
+const StopTimedOut = -1;
 const MaxBuffered = 64 * 1024;
 
 interface StreamControl {
@@ -249,7 +251,7 @@ async function* runStream(options: DictationOptions, control: StreamControl): As
             sendMode(control);
             sender ??= pump(link, frames, () => {
                 if (link.socket?.readyState === 1) link.socket.send(JSON.stringify({ type: "stop" }));
-                stopTimer = setTimeout(() => push({ close: 4000 }), StopWaitMs);
+                stopTimer = setTimeout(() => push({ close: StopTimedOut }), StopWaitMs);
             }).catch(() => push({ close: 1006 }));
 
             let outcome: DictationError | null | "retry" = null;

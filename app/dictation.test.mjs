@@ -567,3 +567,15 @@ test("stream: the ticket appears only in the one offer: never in an event, an er
     // Positive control: the scan finds the ticket where it must be.
     assert.ok(runs[0].sockets.sockets[0].protocols.join(",").includes(Ticket));
 });
+
+test("stream: a stop with no close in 10 s ends with request_failed, never a silent normal end", async () => {
+    // Comms m1798567309939: the last final may be missing, so the caller must see it.
+    const fake = fakeFetch(json(200, cloud()), [ticketAnswer(), ticketAnswer()]);
+    const sockets = fakeSockets(socket => socket.open());
+
+    const events = await collect(startDictation(streamOptions(fake, sockets)));
+
+    assert.equal(errorOf(events)?.code, DictationCodes.requestFailed);
+    assert.deepEqual(JSON.parse(sockets.sockets[0].sent.at(-1)), { type: "stop" });
+    assert.equal(fake.posts().length, 1);
+});
